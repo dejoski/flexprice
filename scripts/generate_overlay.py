@@ -3,17 +3,22 @@
 generate_overlay.py — Generates .speakeasy/overlays/flexprice-sdk.yaml
 
 Reads docs/swagger/swagger-3-0.json and produces a Speakeasy overlay that:
-  - Strips dto. prefix from all 218 dto.* schemas
-  - Renames top-level entity response types (e.g. CustomerResponse → Customer)
-  - Renames errors.* schemas to clean names
-  - Renames the 'error' property on ErrorResponse → 'detail' (avoids Error_ in Go)
-  - Patches 177 timestamp fields with format: date-time
+  - Keeps SDK names stable when a response and its model coexist
+  - Strips dto. and errors. prefixes only when the target name is free
+  - Names the error property detail when present and unambiguous
+  - Annotates unformatted timestamp strings, including nested items
+
+Run with --check to validate the committed overlay without writing it.
+Clean schema names are retained by default. Use --rename-entities to opt in
+to the original generator's shorter entity response names for a new SDK.
 """
 
+import argparse
 import json
 import re
 import sys
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 SPEC_PATH = Path("docs/swagger/swagger-3-0.json")
 OVERLAY_PATH = Path(".speakeasy/overlays/flexprice-sdk.yaml")
@@ -43,58 +48,56 @@ TIMESTAMP_PATTERNS = re.compile(
 
 def quote(s: str) -> str:
     """Wrap a schema name in double-quoted JSONPath bracket notation (RFC 9535)."""
-    return f'["{s}"]'
+    return f"[{json.dumps(s)}]"
 
 
-def build_actions(spec: dict) -> list:
+def build_actions(spec: dict, *, rename_entities: bool = False) -> list:
     actions = []
-    schemas = spec.get("components", {}).get("schemas", {})
+    schemas = spec.get("components", {}).get("schemas")
+    if not isinstance(schemas, dict) or not schemas:
+        raise ValueError("Missing or empty OpenAPI components.schemas")
+    override_key = "x-speakeasy-name-override"
+    reserved = set(schemas)
+    reserved.update(schema[override_key] for schema in schemas.values()
+                    if isinstance(schema, dict) and isinstance(schema.get(override_key), str))
 
-    # ── 1. Strip dto. prefix & apply entity renames ─────────────────────────
-    dto_schemas = [n for n in schemas if n.startswith("dto.")]
-    if dto_schemas:
-        for name in dto_schemas:
-            if name in ENTITY_RENAMES:
-                override = ENTITY_RENAMES[name]
-            else:
-                override = name[4:]  # strip "dto."
+    # Mixed specs can contain both dto.CustomerResponse and Customer.
+    # Never assign a second SDK name already owned by a different schema.
+    for name in sorted(schemas):
+        schema = schemas[name]
+        if not isinstance(schema, dict):
+            continue
+        existing = schema.get(override_key)
+        if name.startswith(("dto.", "errors.")):
+            clean = name.split(".", 1)[1]
+        elif rename_entities and "dto." + name in ENTITY_RENAMES:
+            clean = name
+        else:
+            continue
+        candidate = ENTITY_RENAMES.get("dto." + clean, clean) if rename_entities else clean
+        if candidate in reserved and candidate != existing:
+            candidate = clean
+        if existing and existing != candidate:
+            continue
+        if candidate and candidate != name and (candidate not in reserved or candidate == existing):
             actions.append({
                 "target": f"$.components.schemas{quote(name)}",
-                "update": {"x-speakeasy-name-override": override},
+                "update": {override_key: candidate},
             })
-    else:
-        # Schema names are already clean — add entity renames directly
-        for clean_name, override in ENTITY_RENAMES.items():
-            schema_name = clean_name[4:]  # strip "dto." to get "CustomerResponse"
-            if schema_name in schemas:
-                actions.append({
-                    "target": f"$.components.schemas{quote(schema_name)}",
-                    "update": {"x-speakeasy-name-override": override},
-                })
+            reserved.add(candidate)
 
-    # ── 2. Rename errors.* schemas ──────────────────────────────────────────
-    for name in schemas:
-        if not name.startswith("errors."):
+    for error_name in ("errors.ErrorResponse", "ErrorResponse"):
+        schema = schemas.get(error_name)
+        if not isinstance(schema, dict):
             continue
-        override = name[7:]  # strip "errors."
-        actions.append({
-            "target": f"$.components.schemas{quote(name)}",
-            "update": {"x-speakeasy-name-override": override},
-        })
-
-    # ── 3. Rename 'error' property on ErrorResponse → 'detail' ─────────────
-    #    The JSON field name 'error' is a Go reserved keyword; Speakeasy
-    #    escapes it to Error_ which is confusing. Renaming to 'detail' in
-    #    the SDK (via x-speakeasy-name-override on the property) fixes this.
-    if "errors.ErrorResponse" in schemas:
-        err_props = schemas["errors.ErrorResponse"].get("properties", {})
-        if "error" in err_props:
+        props = schema.get("properties")
+        if not isinstance(props, dict) or "detail" in props:
+            continue
+        error = props.get("error")
+        if isinstance(error, dict) and override_key not in error:
             actions.append({
-                "target": (
-                    f"$.components.schemas{quote('errors.ErrorResponse')}"
-                    f".properties{quote('error')}"
-                ),
-                "update": {"x-speakeasy-name-override": "detail"},
+                "target": f"$.components.schemas{quote(error_name)}.properties{quote('error')}",
+                "update": {override_key: "detail"},
             })
 
     # ── 4. Patch timestamp fields with format: date-time ────────────────────
@@ -114,6 +117,11 @@ def build_actions(spec: dict) -> list:
                 for prop_name, prop in props.items():
                     if isinstance(prop, dict):
                         out.append((prop_name, prop, suffix))
+                        walk(prop, suffix + quote(prop_name))
+            for child_name in ("items", "additionalProperties"):
+                child_schema = node.get(child_name)
+                if isinstance(child_schema, dict):
+                    walk(child_schema, f"{path_prefix}.{child_name}")
             for combiner in ("allOf", "anyOf", "oneOf"):
                 subs = node.get(combiner)
                 if not isinstance(subs, list):
@@ -135,7 +143,7 @@ def build_actions(spec: dict) -> list:
         for prop_name, prop, path_suffix in _get_properties(schema):
             if (
                 prop.get("type") == "string"
-                and prop.get("format") != "date-time"
+                and not any(k in prop for k in ("format", "enum", "const", "$ref", "pattern"))
                 and TIMESTAMP_PATTERNS.search(prop_name)
             ):
                 actions.append({
@@ -146,26 +154,41 @@ def build_actions(spec: dict) -> list:
                     "update": {"format": "date-time"},
                 })
 
-    return actions
+    return sorted(actions, key=lambda a: a["target"])
 
 
-def write_overlay(actions: list) -> None:
+def render_overlay(actions: list) -> str:
     # Write as YAML manually to avoid requiring PyYAML and to control formatting
     lines = [
         "overlay: 1.0.0",
         "info:",
         "  title: Flexprice SDK and MCP customizations",
-        "  version: 2.1.0",
-        "actions:",
+        "  version: 2.1.1",
+        "actions:" if actions else "actions: []",
     ]
     for action in actions:
-        target = action["target"]
+        target = action["target"].replace("'", "''")
         update = action["update"]
         lines.append(f"  - target: '{target}'")
         lines.append("    update:")
         for k, v in update.items():
             lines.append(f"      {k}: {json.dumps(v)}")
-    OVERLAY_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
+
+
+def write_overlay(actions: list) -> None:
+    text = render_overlay(actions)
+    OVERLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", delete=False,
+                                dir=OVERLAY_PATH.parent) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+        temporary.replace(OVERLAY_PATH)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -174,7 +197,15 @@ def main() -> None:
         sys.exit(1)
 
     spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
-    actions = build_actions(spec)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--rename-entities", action="store_true")
+    args = parser.parse_args()
+    actions = build_actions(spec, rename_entities=args.rename_entities)
+    if args.check:
+        if not OVERLAY_PATH.is_file() or OVERLAY_PATH.read_text(encoding="utf-8") != render_overlay(actions):
+            sys.exit("SDK overlay is stale. Run python scripts/generate_overlay.py")
+        return
     write_overlay(actions)
 
     print(f"Written {len(actions)} overlay actions to {OVERLAY_PATH}")

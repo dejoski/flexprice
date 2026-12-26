@@ -3,12 +3,9 @@ info:
   title: Flexprice SDK and MCP customizations
   version: 2.1.1
 actions:
-  - target: '$.components.schemas["errors.ErrorDetail"]'
+  - target: '$.components.schemas["errors.ErrorCode"]'
     update:
-      x-speakeasy-name-override: "ErrorDetail"
+      x-speakeasy-name-override: "ErrorCode"
   - target: '$.components.schemas["errors.ErrorResponse"]'
     update:
       x-speakeasy-name-override: "ErrorResponse"
-  - target: '$.components.schemas["errors.ErrorResponse"].properties["error"]'
-    update:
-      x-speakeasy-name-override: "detail"
